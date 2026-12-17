@@ -135,6 +135,11 @@
     position: sticky;
     top: 72px;
     width: 265px;
+    max-height: calc(100vh - 88px);
+    max-height: calc(100dvh - 88px);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
     flex-shrink: 0;
     background: #ffffff;
     border: 1px solid #e2e8f0;
@@ -448,11 +453,45 @@
     break-inside: avoid;
     page-break-inside: avoid;
   }
-  @media (max-width: 900px) {
+  @media (max-width: 960px) {
+    .sidebar {
+      width: 215px;
+      margin: 12px 0 12px 10px;
+      padding: 12px 10px;
+    }
+    .sidebar nav a {
+      font-size: 8.8pt;
+      padding: 5px 6px;
+    }
+    .main {
+      margin: 12px 12px 28px 12px;
+      padding: 20px 22px 36px;
+    }
+  }
+  @media (max-width: 640px) {
     .layout { display: block; padding-top: 60px; }
     .sidebar { display: none; }
     .main { margin: 0; border-radius: 0; padding: 18px 16px; border: none; }
     .topbar-print-btn { display: none; }
+  }
+  @media (max-height: 520px) {
+    .manual-topbar { height: 46px; padding: 0 12px; }
+    .topbar-brand img { width: 28px; height: 28px; }
+    .topbar-close-btn { padding: 6px 12px; font-size: 9pt; }
+    .topbar-print-btn { padding: 5px 10px; font-size: 8.5pt; }
+    .topbar-hint { top: 46px; }
+    .layout { padding-top: 52px; }
+    .sidebar {
+      top: 54px;
+      max-height: calc(100vh - 64px);
+      max-height: calc(100dvh - 64px);
+      margin-top: 6px;
+      margin-bottom: 6px;
+      padding: 10px;
+    }
+    .sidebar-brand { padding-bottom: 8px; margin-bottom: 8px; }
+    .sidebar-brand img { width: 32px; height: 32px; }
+    .chapter, .cover, .toc-box { scroll-margin-top: 56px; }
   }
   @media print {
     body { background: #fff; font-size: 10.5pt; }
