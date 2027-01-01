@@ -11,6 +11,9 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
         this.initState(msg);
       } else if (msg.type === 'setRate' && this.state) {
         this.state.playbackRate = Math.max(0.25, Math.min(2.0, msg.playbackRate || 1.0));
+        this.state.anchorPending = true;
+      } else if (msg.type === 'data' && this.state) {
+        this.state.chunks.set(msg.index, msg.channels);
       } else if (msg.type === 'stop') {
         this.active = false;
         this.state = null;
@@ -19,8 +22,7 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
   }
 
   initState(msg) {
-    const channels = msg.channels || [];
-    if (!channels.length || !channels[0] || !channels[0].length) {
+    if (!(msg.totalSamples > 0) || !(msg.numCh > 0) || !(msg.chunkSamples > 0)) {
       this.active = false;
       this.state = null;
       return;
@@ -51,11 +53,7 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
       twCos[k] = Math.cos(ang);
       twSin[k] = Math.sin(ang);
     }
-    const expectedAdv = new Float32Array(half + 1);
-    for (let k = 0; k <= half; k++) {
-      expectedAdv[k] = (2 * Math.PI * k * hopS) / N;
-    }
-    const numCh = Math.min(2, channels.length);
+    const numCh = Math.min(2, msg.numCh);
     const outCap = N * 4;
     const mkArr = (len) => Array.from({ length: numCh }, () => new Float32Array(len));
     this.state = {
@@ -66,15 +64,14 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
       twiddleSin: twSin,
       // Hann^2 with 75% overlap (hop = N/4) sums to 1.5
       olaNorm: 1 / 1.5,
-      expectedAdv,
       re: new Float32Array(N),
       im: new Float32Array(N),
       mag: new Float32Array(half + 1),
-      phase: new Float32Array(half + 1),
-      outPhase: new Float32Array(half + 1),
       peaks: new Int32Array(half + 1),
-      prevPhase: mkArr(half + 1),
-      synthPhase: mkArr(half + 1),
+      prevRe: mkArr(half + 1),
+      prevIm: mkArr(half + 1),
+      synthRe: mkArr(half + 1),
+      synthIm: mkArr(half + 1),
       prevMag: mkArr(half + 1),
       prevFluxAvg: new Float32Array(numCh),
       olaBuf: mkArr(N),
@@ -82,10 +79,17 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
       outQueueRead: 0,
       outQueueLen: 0,
       outQueueCap: outCap,
-      channels,
+      // 曲のデータは必要な分だけ順に受け取る（一度に全部送ると、始まりが遅れメモリも倍使う）
+      chunks: new Map(),
+      chunkSamples: msg.chunkSamples,
+      requestedIndex: msg.sentIndex || 0,
       numCh,
-      readPos: Math.max(0, msg.startSample || 0),
-      endSample: Math.min(channels[0].length, msg.endSample > 0 ? msg.endSample : channels[0].length),
+      startSample: Math.max(0, msg.startSample || 0),
+      readPos: 0,
+      endSample: Math.min(msg.totalSamples, msg.endSample > 0 ? msg.endSample : msg.totalSamples),
+      lastStartIdx: 0,
+      started: false,
+      anchorPending: false,
       playbackRate: Math.max(0.25, Math.min(2.0, msg.playbackRate || 1.0)),
       firstFrame: true,
       ended: false,
@@ -136,33 +140,80 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
     }
   }
 
+  // 指定位置からNサンプル分のデータが届いているか。足りなくなる前に続きも頼む
+  hasData(st) {
+    const from = Math.floor(st.readPos);
+    const last = Math.floor((st.endSample - 1) / st.chunkSamples);
+    const lo = Math.max(0, Math.floor(from / st.chunkSamples));
+    const hi = Math.min(last, Math.floor((from + st.N - 1) / st.chunkSamples));
+    while (st.requestedIndex < Math.min(last, hi + 2)) {
+      st.requestedIndex++;
+      this.port.postMessage({ type: 'need', index: st.requestedIndex });
+    }
+    for (const key of st.chunks.keys()) {
+      if (key < lo) st.chunks.delete(key);
+    }
+    for (let c = lo; c <= hi; c++) {
+      if (!st.chunks.has(c)) return false;
+    }
+    return true;
+  }
+
+  readWindow(st, ch, startIdx) {
+    const { N, re, im, window, chunkSamples, endSample } = st;
+    im.fill(0);
+    let index = -1;
+    let data = null;
+    for (let i = 0; i < N; i++) {
+      const si = startIdx + i;
+      if (si < 0 || si >= endSample) {
+        re[i] = 0;
+        continue;
+      }
+      const c = Math.floor(si / chunkSamples);
+      if (c !== index) {
+        index = c;
+        const chunk = st.chunks.get(c);
+        data = chunk ? chunk[ch] : null;
+      }
+      re[i] = data ? data[si - c * chunkSamples] * window[i] : 0;
+    }
+  }
+
+  // 曲のどの位置が、いつ鳴るかを知らせる。画面と判定の時計はこれだけを基準に進む
+  postAnchor(frame, samplePos, rate) {
+    this.port.postMessage({
+      type: 'anchor',
+      time: frame / sampleRate,
+      trackSec: samplePos / sampleRate,
+      rate,
+    });
+  }
+
   synthesizeOneHop(st) {
-    const { N, half, hopS, window, re, im, mag, phase, outPhase, peaks, expectedAdv } = st;
+    const { N, half, hopS, window, re, im, mag, peaks } = st;
     const hopA = hopS * st.playbackRate;
     const startIdx = Math.floor(st.readPos);
     const twoPi = 2 * Math.PI;
-    const invRate = 1 / Math.max(0.25, st.playbackRate);
+    // 読み出しは整数位置なので、前回から実際に進んだサンプル数で位相を計算する（音程の揺れを防ぐ）
+    const hop = st.firstFrame ? hopS : Math.max(1, startIdx - st.lastStartIdx);
+    const stretch = hopS / hop;
 
     for (let ch = 0; ch < st.numCh; ch++) {
-      const src = st.channels[ch];
-      const srcLen = src.length;
-      for (let i = 0; i < N; i++) {
-        const si = startIdx + i;
-        re[i] = si >= 0 && si < srcLen && si < st.endSample ? src[si] * window[i] : 0;
-        im[i] = 0;
-      }
+      this.readWindow(st, ch, startIdx);
       this.fft(re, im, false, st);
 
-      const prevP = st.prevPhase[ch];
-      const synthP = st.synthPhase[ch];
+      const prevRe = st.prevRe[ch];
+      const prevIm = st.prevIm[ch];
+      const synthRe = st.synthRe[ch];
+      const synthIm = st.synthIm[ch];
       const prevM = st.prevMag[ch];
       let flux = 0;
+      let total = 0;
       for (let k = 0; k <= half; k++) {
-        const r = re[k];
-        const m = im[k];
-        const mg = Math.hypot(r, m);
+        const mg = Math.sqrt(re[k] * re[k] + im[k] * im[k]);
         mag[k] = mg;
-        phase[k] = Math.atan2(m, r);
+        total += mg;
         const diffM = mg - prevM[k];
         if (diffM > 0) flux += diffM;
         prevM[k] = mg;
@@ -170,72 +221,65 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
 
       // トランジェント（ピアノ打鍵・打楽器アタック）検出
       const avgFlux = st.prevFluxAvg[ch];
-      const isTransient = !st.firstFrame && avgFlux > 0.001 && flux > avgFlux * 2.8 && flux > 2.0;
+      // 和音のうなり程度の変化を打鍵と取り違えないよう、全体の大きさに対する増え方も見る
+      const isTransient =
+        !st.firstFrame &&
+        avgFlux > 0.001 &&
+        flux > avgFlux * 2.8 &&
+        flux > 2.0 &&
+        flux > total * 0.15;
       st.prevFluxAvg[ch] = avgFlux * 0.85 + flux * 0.15;
 
-      if (st.firstFrame || isTransient) {
-        for (let k = 0; k <= half; k++) {
-          synthP[k] = phase[k];
-          outPhase[k] = phase[k];
-          prevP[k] = phase[k];
-        }
-      } else {
-        // Identity Phase Locking: ピーク検出 -> ピークの真の周波数で位相進行 -> 近傍ビンをピークに追従
-        let peakCount = 0;
+      // Identity Phase Locking: ピーク検出 -> ピークの真の周波数で位相進行 -> 近傍ビンを同じだけ回す
+      let peakCount = 0;
+      if (!st.firstFrame && !isTransient) {
         for (let k = 1; k < half; k++) {
           if (mag[k] > mag[k - 1] && mag[k] >= mag[k + 1] && mag[k] > 1e-6) {
             peaks[peakCount++] = k;
           }
         }
-        if (peakCount === 0) {
-          for (let k = 0; k <= half; k++) {
-            const expA = expectedAdv[k] * st.playbackRate;
-            let dp = phase[k] - prevP[k] - expA;
+      }
+      let pi = -1;
+      let cr = 1;
+      let ci = 0;
+      for (let k = 0; k <= half; k++) {
+        const r = re[k];
+        const m = im[k];
+        if (peakCount > 0 && k > 0 && k < half) {
+          let moved = pi < 0;
+          if (moved) pi = 0;
+          while (pi + 1 < peakCount && Math.abs(peaks[pi + 1] - k) <= Math.abs(peaks[pi] - k)) {
+            pi++;
+            moved = true;
+          }
+          if (moved) {
+            const p = peaks[pi];
+            // p < k のビンはすでに今回の値へ書き換わっているが、ピークは必ず k 以上にある
+            const ph = Math.atan2(im[p], re[p]);
+            const expA = (twoPi * p * hop) / N;
+            let dp = ph - Math.atan2(prevIm[p], prevRe[p]) - expA;
             dp -= twoPi * Math.round(dp / twoPi);
-            const omega = (expA + dp) * invRate;
-            synthP[k] += omega;
-            outPhase[k] = synthP[k];
-            prevP[k] = phase[k];
+            const rot = Math.atan2(synthIm[p], synthRe[p]) + (expA + dp) * stretch - ph;
+            cr = Math.cos(rot);
+            ci = Math.sin(rot);
           }
         } else {
-          // 各ピークの合成位相を更新
-          for (let i = 0; i < peakCount; i++) {
-            const p = peaks[i];
-            const expA = expectedAdv[p] * st.playbackRate;
-            let dp = phase[p] - prevP[p] - expA;
-            dp -= twoPi * Math.round(dp / twoPi);
-            const omega = (expA + dp) * invRate;
-            synthP[p] += omega;
-          }
-          // 近傍ビンへ位相回転量をロック
-          let pi = 0;
-          for (let k = 0; k <= half; k++) {
-            while (pi + 1 < peakCount && Math.abs(peaks[pi + 1] - k) <= Math.abs(peaks[pi] - k)) {
-              pi++;
-            }
-            const p = peaks[pi];
-            const rot = synthP[p] - phase[p];
-            outPhase[k] = phase[k] + rot;
-            prevP[k] = phase[k];
-          }
-          // DC / Nyquist はゼロ虚部
-          outPhase[0] = phase[0];
-          outPhase[half] = phase[half];
+          cr = 1;
+          ci = 0;
         }
+        prevRe[k] = r;
+        prevIm[k] = m;
+        const or = r * cr - m * ci;
+        const oi = r * ci + m * cr;
+        synthRe[k] = or;
+        synthIm[k] = oi;
+        re[k] = or;
+        im[k] = oi;
       }
-
       // 逆FFT用スペクトル復元（共役対称）
-      for (let k = 0; k <= half; k++) {
-        const mg = mag[k];
-        const op = outPhase[k];
-        const r = mg * Math.cos(op);
-        const imv = mg * Math.sin(op);
-        re[k] = r;
-        im[k] = imv;
-        if (k > 0 && k < half) {
-          re[N - k] = r;
-          im[N - k] = -imv;
-        }
+      for (let k = 1; k < half; k++) {
+        re[N - k] = re[k];
+        im[N - k] = -im[k];
       }
       im[0] = 0;
       im[half] = 0;
@@ -264,6 +308,7 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
 
     st.outQueueLen += hopS;
     st.firstFrame = false;
+    st.lastStartIdx = startIdx;
     st.readPos += hopA;
     if (st.readPos >= st.endSample) {
       st.ended = true;
@@ -284,7 +329,35 @@ class PitchStretchProcessor extends AudioWorkletProcessor {
     }
 
     const st = this.state;
-    while (st.outQueueLen < frames && !st.ended) {
+    const center = st.N / 2;
+    if (!st.started) {
+      // 出力の先頭がちょうど startSample になるよう位置を決め、重ね合わせがそろうまでの3回分は捨てる
+      const rate = st.playbackRate;
+      st.readPos = st.startSample - center * (1 - rate) - 3 * st.hopS * rate;
+      if (this.hasData(st)) {
+        for (let i = 0; i < 3; i++) this.synthesizeOneHop(st);
+        st.outQueueRead = (st.outQueueRead + st.outQueueLen) % st.outQueueCap;
+        st.outQueueLen = 0;
+        st.ended = false;
+        st.started = true;
+        st.anchorPending = false;
+        this.postAnchor(currentFrame, st.startSample, rate);
+      }
+    }
+    while (st.started && st.outQueueLen < frames && !st.ended) {
+      if (!this.hasData(st)) {
+        // データ待ちで音が空いたら、再開した位置から時計を合わせ直す
+        st.anchorPending = true;
+        break;
+      }
+      if (st.anchorPending) {
+        st.anchorPending = false;
+        this.postAnchor(
+          currentFrame + st.outQueueLen + center,
+          st.readPos + center,
+          st.playbackRate
+        );
+      }
       this.synthesizeOneHop(st);
     }
 
